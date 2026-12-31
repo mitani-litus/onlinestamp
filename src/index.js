@@ -2,9 +2,7 @@
 const express = require('express');
 const path = require('path');
 const cookieParser = require('cookie-parser');
-const fs = require('fs');
-const { v4: uuidv4 } = require('uuid');
-const { S3Client, GetObjectCommand, PutObjectCommand, ListObjectsV2Command } = require('@aws-sdk/client-s3');
+const { S3Client, GetObjectCommand, PutObjectCommand } = require('@aws-sdk/client-s3');
 
 const adminRoutes = require('./routes/admin');
 const adminAuth = require('./middleware/adminAuth');
@@ -47,77 +45,96 @@ app.locals.rmWhitespace = false;
 // 管理画面認証
 app.use('/admin', adminAuth, adminRoutes);
 
-// userIdをCookieで保持
-app.use((req, res, next) => {
-  if (!req.cookies.userId) {
-    const newId = uuidv4();
-    res.cookie('userId', newId, { maxAge: 365 * 24 * 60 * 60 * 1000 });
-    req.userId = newId;
-  } else {
-    req.userId = req.cookies.userId;
-  }
-  next();
-});
-
-// ユーザーデータ保存先
-const getUserDataPath = (userId) => path.join('/tmp', `stamps-${userId}.json`);
+// async ルートの例外を共通のエラー処理へ渡す
+const wrap = (handler) => (req, res, next) => handler(req, res, next).catch(next);
 
 // S3 から JSON 読み込み
+// 読み込めないときは例外にする（空データとして扱うと「無効なQR」等の誤表示になる）
 async function loadJsonFromS3(key) {
-  try {
-    const data = await s3.send(new GetObjectCommand({ Bucket: BUCKET_NAME, Key: key }));
-    return await streamToString(data.Body).then(JSON.parse);
-  } catch (e) {
-    console.error(`Failed to load ${key} from S3`, e);
-    return {};
-  }
+  const data = await s3.send(new GetObjectCommand({ Bucket: BUCKET_NAME, Key: key }));
+  return JSON.parse(await streamToString(data.Body));
 }
 
 // S3からユーザースタンプデータを読み込み
+// 「データがない」場合だけ初期構造を返す。通信エラー等は例外のまま上げ、
+// 取得済みスタンプを空データで上書きしないようにする
 async function loadUserStamps(userId) {
+  const now = new Date().toISOString();
+  let data;
   try {
-    const data = await s3.send(new GetObjectCommand({
+    data = await s3.send(new GetObjectCommand({
       Bucket: BUCKET_NAME,
       Key: `user-stamps/${userId}.json`
     }));
-    const content = JSON.parse(await data.Body.transformToString());
-    
-    // 旧形式（配列）から新形式への自動移行
-    if (Array.isArray(content)) {
-      return {
-        userId: userId,
-        stamps: content.map(stampId => ({
-          stampId: stampId,
-          stampName: null,
-          acquiredAt: new Date().toISOString(),
-          location: null
-        })),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-    }
-    
-    return content;
   } catch (err) {
-    // データがない場合は初期構造を返す
+    if (err.name !== 'NoSuchKey') throw err;
     return {
-      userId: userId,
-      stamps: [],
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      stampData: { userId, stamps: [], createdAt: now, updatedAt: now },
+      etag: null
     };
   }
+
+  const content = JSON.parse(await data.Body.transformToString());
+
+  // 旧形式（配列）から新形式への自動移行
+  const stampData = Array.isArray(content)
+    ? {
+        userId,
+        stamps: content.map(stampId => ({
+          stampId,
+          stampName: null,
+          acquiredAt: now,
+          location: null
+        })),
+        createdAt: now,
+        updatedAt: now
+      }
+    : content;
+
+  return { stampData, etag: data.ETag };
 }
 
 // S3にユーザースタンプデータを保存
-async function saveUserStamps(userId, stampData) {
+// 読み込み後に別のリクエストが更新していた場合は保存せずエラーになる
+async function saveUserStamps(userId, stampData, etag) {
   stampData.updatedAt = new Date().toISOString();
   await s3.send(new PutObjectCommand({
     Bucket: BUCKET_NAME,
     Key: `user-stamps/${userId}.json`,
     Body: JSON.stringify(stampData, null, 2),
-    ContentType: "application/json"
+    ContentType: "application/json",
+    ...(etag ? { IfMatch: etag } : { IfNoneMatch: '*' })
   }));
+}
+
+// 他のリクエストとの競合による保存失敗か
+function isWriteConflict(err) {
+  return ['PreconditionFailed', 'ConditionalRequestConflict'].includes(err.name)
+    || [409, 412].includes(err.$metadata?.httpStatusCode);
+}
+
+// スタンプを1つ記録する。競合したら最新データを読み直してやり直す
+const MAX_SAVE_ATTEMPTS = 6;
+async function collectStamp(userId, stampId, stampName) {
+  for (let attempt = 1; ; attempt++) {
+    const { stampData, etag } = await loadUserStamps(userId);
+    if (getUserStampIds(stampData).includes(stampId)) return;
+
+    stampData.stamps.push({
+      stampId,
+      stampName,
+      acquiredAt: new Date().toISOString(),
+      location: null
+    });
+
+    try {
+      await saveUserStamps(userId, stampData, etag);
+      return;
+    } catch (err) {
+      if (!isWriteConflict(err) || attempt >= MAX_SAVE_ATTEMPTS) throw err;
+      await new Promise(resolve => setTimeout(resolve, Math.random() * 100 * attempt));
+    }
+  }
 }
 
 // スタンプIDの配列を取得（後方互換性のため）
@@ -135,47 +152,47 @@ function streamToString(stream) {
   });
 }
 
-// スタンプページ
-app.get('/stamp/:hash', async (req, res) => {
+// QRコードのハッシュからスタンプを探す
+async function findStampByHash(hash) {
   const stamps = await loadJsonFromS3(STAMP_FILE);
-  const stampId = Object.keys(stamps).find(id => stamps[id].hash === req.params.hash);
+  const stampId = Object.keys(stamps).find(id => stamps[id].hash === hash);
+  return stampId ? { stampId, stampName: stamps[stampId].name } : null;
+}
 
-  if (!stampId) return res.status(404).send("Invalid stamp");
+// スタンプページ
+// ここでは記録しない。アプリの事前表示や安全確認によるアクセスを数えないよう、
+// 画面が開いてから /collect で記録する
+app.get('/stamp/:hash', wrap(async (req, res) => {
+  const stamp = await findStampByHash(req.params.hash);
+  if (!stamp) return res.status(404).send("Invalid stamp");
 
-  // ユーザーのスタンプ履歴をS3から取得
-  const userStampData = await loadUserStamps(req.userId);
-  const userStampIds = getUserStampIds(userStampData);
+  res.set('Cache-Control', 'no-store');
+  res.render('stamp', { ...stamp, collectUrl: `/stamp/${encodeURIComponent(req.params.hash)}/collect` });
+}));
 
-  // 新しいスタンプを追加
-  if (!userStampIds.includes(stampId)) {
-    userStampData.stamps.push({
-      stampId: stampId,
-      stampName: stamps[stampId].name,
-      acquiredAt: new Date().toISOString(),
-      location: null
-    });
-    
-    // 初回作成時のみcreatedAtを設定
-    if (!userStampData.createdAt) {
-      userStampData.createdAt = new Date().toISOString();
-    }
-    
-    await saveUserStamps(req.userId, userStampData);
+// スタンプの記録
+app.post('/stamp/:hash/collect', wrap(async (req, res) => {
+  const stamp = await findStampByHash(req.params.hash);
+  if (!stamp) return res.status(404).send("Invalid stamp");
+
+  // Cookieを保存できないブラウザでは、記録しても次のスタンプとつながらない
+  if (!req.cookies.userId) {
+    return res.status(400).json({ error: 'cookie-required' });
   }
 
-  // シンプルにレンダリング
-  res.render('stamp', { 
-    stampId, 
-    stampName: stamps[stampId].name
-  });
-});
+  await collectStamp(req.userId, stamp.stampId, stamp.stampName);
+
+  // JavaScript が無効な場合のフォーム送信は一覧へ移動
+  if (req.body.form) return res.redirect(303, '/my-stamps');
+  res.json({ ok: true });
+}));
 
 // 獲得スタンプ一覧
-app.get('/my-stamps', async (req, res) => {
+app.get('/my-stamps', wrap(async (req, res) => {
   const allStamps = await loadJsonFromS3(STAMP_FILE);
 
   // ユーザー取得済みスタンプをS3から取得
-  const userStampData = await loadUserStamps(req.userId);
+  const { stampData: userStampData } = await loadUserStamps(req.userId);
   const userStampIds = getUserStampIds(userStampData);
 
   // 全スタンプを基準に「取得済みかどうか」を判定
@@ -190,21 +207,14 @@ app.get('/my-stamps', async (req, res) => {
   });
 
   res.render('my-stamps', { stamps, allStamps });
-});
+}));
 
 // トップページ
-app.get('/', async (req, res) => {
+app.get('/', wrap(async (req, res) => {
   const stampNames = await loadJsonFromS3(STAMP_FILE);
 
-  let userId = req.cookies.userId;
-  if (!userId) {
-    userId = uuidv4();
-    res.cookie('userId', userId, { maxAge: 365 * 24 * 60 * 60 * 1000 });
-  }
-  req.userId = userId;
-
   // ユーザー取得済みスタンプをS3から取得
-  const userStampData = await loadUserStamps(req.userId);
+  const { stampData: userStampData } = await loadUserStamps(req.userId);
   const userStampIds = getUserStampIds(userStampData);
 
   // 全スタンプを基準に「取得済みかどうか」を判定
@@ -224,11 +234,11 @@ app.get('/', async (req, res) => {
     allStamps: stampNames,
     baseUrl: req.baseUrlFull
   });
-});
+}));
 
 
 // 画像配信用ルート
-app.get('/logos/:id', async (req, res) => {
+app.get('/logos/:id', wrap(async (req, res) => {
   const allStamps = await loadJsonFromS3(STAMP_FILE);
   const id = String(req.params.id);
 
@@ -248,7 +258,7 @@ app.get('/logos/:id', async (req, res) => {
     console.error('Error fetching logo:', err);
     res.status(500).send('Error fetching logo');
   }
-});
+}));
 
 // 会場マップ配信用ルート
 app.get('/map', async (req, res) => {
@@ -267,6 +277,14 @@ app.get('/map', async (req, res) => {
     console.error('Error fetching map:', err);
     res.status(404).send('Map not found');
   }
+});
+
+// 共通のエラー処理
+app.use((err, req, res, next) => {
+  console.error(`${req.method} ${req.path} failed`, err);
+  if (res.headersSent) return next(err);
+  if (req.method === 'POST' && !req.body?.form) return res.status(503).json({ error: 'unavailable' });
+  res.status(503).render('error');
 });
 
 module.exports = app;

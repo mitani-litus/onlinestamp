@@ -7,6 +7,26 @@
   <link rel="stylesheet" href="/css/stamp.css">
   <style>
     /* stamp.ejs 専用スタイル */
+    [hidden] {
+      display: none !important;
+    }
+
+    button.action-button {
+      border: none;
+      font-family: inherit;
+      cursor: pointer;
+      margin-top: 1rem;
+    }
+
+    #collect-status,
+    #collected {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      width: 100%;
+      text-align: center;
+    }
+
     body {
       display: flex;
       align-items: center;
@@ -133,6 +153,21 @@
 <body>
   <div class="container">
     <div class="stamp-card">
+      <!-- 記録中・失敗時の表示 -->
+      <div id="collect-status" role="status">
+        <h1 id="collect-message">スタンプを記録しています…</h1>
+        <p id="collect-help" hidden></p>
+        <button type="button" id="collect-retry" class="action-button" hidden>もう一度試す</button>
+      </div>
+      <noscript>
+        <style>#collect-status { display: none; }</style>
+        <form method="POST" action="<%= collectUrl %>">
+          <input type="hidden" name="form" value="1">
+          <button type="submit" class="action-button">スタンプを獲得する</button>
+        </form>
+      </noscript>
+
+      <div id="collected" hidden>
       <!-- 成功アイコン -->
       <div class="success-icon">🎉</div>
       
@@ -157,7 +192,63 @@
       <a href="/my-stamps" class="action-button">
         📋 獲得したスタンプ一覧を見る
       </a>
+      </div>
     </div>
   </div>
+  <script>
+    (function () {
+      var url = '<%= collectUrl %>';
+      var byId = function (id) { return document.getElementById(id); };
+      var running = false;
+
+      function showError(message, help, canRetry) {
+        byId('collect-message').textContent = message;
+        byId('collect-help').textContent = help;
+        byId('collect-help').hidden = false;
+        byId('collect-retry').hidden = !canRetry;
+      }
+
+      function collect(attempt) {
+        running = true;
+        fetch(url, { method: 'POST', credentials: 'same-origin' }).then(function (res) {
+          if (res.ok) {
+            byId('collect-status').hidden = true;
+            byId('collected').hidden = false;
+            return;
+          }
+          if (res.status === 400) {
+            showError('この画面ではスタンプを記録できません', 'スマートフォンの標準カメラで、もう一度二次元コードを読み取ってください。', false);
+            return;
+          }
+          throw new Error('status ' + res.status);
+        }).catch(function () {
+          if (attempt < 3) return setTimeout(function () { collect(attempt + 1); }, attempt * 1000);
+          running = false;
+          showError('スタンプを記録できませんでした', '電波の良い場所で、もう一度お試しください。', true);
+        });
+      }
+
+      function start() {
+        if (running) return;
+        byId('collect-message').textContent = 'スタンプを記録しています…';
+        byId('collect-help').hidden = true;
+        byId('collect-retry').hidden = true;
+        collect(1);
+      }
+
+      byId('collect-retry').addEventListener('click', start);
+
+      // 画面が実際に表示されてから記録する（裏での事前読み込みは数えない）
+      if (document.visibilityState === 'visible') {
+        start();
+      } else {
+        document.addEventListener('visibilitychange', function onVisible() {
+          if (document.visibilityState !== 'visible') return;
+          document.removeEventListener('visibilitychange', onVisible);
+          start();
+        });
+      }
+    })();
+  </script>
 </body>
 </html>

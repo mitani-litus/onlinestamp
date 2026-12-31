@@ -7,6 +7,7 @@ const { S3Client, GetObjectCommand, PutObjectCommand } = require('@aws-sdk/clien
 const adminRoutes = require('./routes/admin');
 const adminAuth = require('./middleware/adminAuth');
 const userCookie = require('./middleware/userCookie');
+const { retryOnConflict, unchangedSince } = require('./conditionalWrite');
 
 // S3 設定
 const s3 = new S3Client({ region: 'ap-northeast-1' });
@@ -103,20 +104,13 @@ async function saveUserStamps(userId, stampData, etag) {
     Key: `user-stamps/${userId}.json`,
     Body: JSON.stringify(stampData, null, 2),
     ContentType: "application/json",
-    ...(etag ? { IfMatch: etag } : { IfNoneMatch: '*' })
+    ...unchangedSince(etag)
   }));
 }
 
-// 他のリクエストとの競合による保存失敗か
-function isWriteConflict(err) {
-  return ['PreconditionFailed', 'ConditionalRequestConflict'].includes(err.name)
-    || [409, 412].includes(err.$metadata?.httpStatusCode);
-}
-
-// スタンプを1つ記録する。競合したら最新データを読み直してやり直す
-const MAX_SAVE_ATTEMPTS = 6;
+// スタンプを1つ記録する
 async function collectStamp(userId, stampId, stampName) {
-  for (let attempt = 1; ; attempt++) {
+  await retryOnConflict(async () => {
     const { stampData, etag } = await loadUserStamps(userId);
     if (getUserStampIds(stampData).includes(stampId)) return;
 
@@ -126,15 +120,8 @@ async function collectStamp(userId, stampId, stampName) {
       acquiredAt: new Date().toISOString(),
       location: null
     });
-
-    try {
-      await saveUserStamps(userId, stampData, etag);
-      return;
-    } catch (err) {
-      if (!isWriteConflict(err) || attempt >= MAX_SAVE_ATTEMPTS) throw err;
-      await new Promise(resolve => setTimeout(resolve, Math.random() * 100 * attempt));
-    }
-  }
+    await saveUserStamps(userId, stampData, etag);
+  });
 }
 
 // スタンプIDの配列を取得（後方互換性のため）

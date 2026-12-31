@@ -97,18 +97,17 @@ router.get('/qrcodes', async (req, res) => {
 
 // スタンプ名・ハッシュ更新
 router.post('/qrcodes', express.urlencoded({ extended: true }), async (req, res) => {
-  const stamps = {};
-  for (const key in req.body) {
-    if (key.startsWith('name_')) {
-      const id = key.replace('name_', '');
-      stamps[id] ||= {};
-      stamps[id].name = req.body[key];
-    }
-    if (key.startsWith('hash_')) {
-      const id = key.replace('hash_', '');
-      stamps[id] ||= {};
-      stamps[id].hash = req.body[key];
-    }
+  // 既存データに上書きし、フォームにない項目（hash / logo）は保持する
+  const stamps = await loadJsonFromS3(STAMP_FILE);
+  for (const id of Object.keys(stamps)) {
+    const name = req.body[`name_${id}`];
+    const hash = req.body[`hash_${id}`];
+    if (name) stamps[id].name = name;
+    if (hash) stamps[id].hash = hash;
+  }
+  // 読み込み失敗時に空データで上書きしない
+  if (Object.keys(stamps).length === 0) {
+    return res.status(500).send('スタンプ情報を読み込めませんでした');
   }
   await saveJsonToS3(STAMP_FILE, stamps);
   res.redirect('/admin/qrcodes');

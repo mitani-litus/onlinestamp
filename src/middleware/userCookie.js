@@ -7,7 +7,7 @@ function userCookie(req, res, next) {
   if (!userId) {
     userId = uuidv4(); // 新しいUUIDを発行
     res.cookie('userId', userId, {
-      maxAge: 1000 * 60 * 60 * 24 * 30, // 30日
+      maxAge: 1000 * 60 * 60 * 24 * 365, // 365日
       httpOnly: true,
       sameSite: 'lax',
       path: '/',

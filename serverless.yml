@@ -5,6 +5,8 @@ provider:
   runtime: nodejs22.x
   region: ap-northeast-1
   timeout: 10
+  # 既存のデプロイ用バケットを使う（バケット作成の権限を不要にする）
+  deploymentBucket: serverless-framework-deployments-ap-northeast-1-0cc7bba4-7066
   environment:
     BASE_URL: https://c8u5pddnye.execute-api.ap-northeast-1.amazonaws.com
     ADMIN_USER: ${env:ADMIN_USER}

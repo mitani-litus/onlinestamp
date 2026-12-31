@@ -6,6 +6,7 @@ const { v4: uuidv4 } = require('uuid');
 const crypto = require('crypto');
 const multer = require('multer'); // ★ 追加
 const path = require('path'); // ★ 追加
+const { retryOnConflict, unchangedSince } = require('../conditionalWrite');
 const router = express.Router();
 
 // S3 クライアント
@@ -27,59 +28,59 @@ const upload = multer({
     if (mimetype && extname) {
       return cb(null, true);
     } else {
-      cb(new Error('画像ファイル（JPEG, PNG, GIF, SVG）のみアップロード可能です'));
+      cb(Object.assign(new Error('画像ファイル（JPEG, PNG, GIF, SVG）のみアップロード可能です'), { status: 400 }));
     }
   }
 });
 
-// S3 から JSON 読み込み
-async function loadJsonFromS3(key) {
+// async ルートの例外を末尾のエラー処理へ渡す
+const wrap = (handler) => (req, res, next) => handler(req, res, next).catch(next);
+
+// スタンプ設定を読み込む
+// ファイルがない（新規環境の）場合だけ空とみなす。通信エラー等は例外のまま上げ、
+// 登録済みの団体を空データで上書きしないようにする
+async function loadStamps() {
+  let data;
   try {
-    const data = await s3.send(new GetObjectCommand({ Bucket: BUCKET_NAME, Key: key }));
-    const chunks = [];
-    for await (const chunk of data.Body) {
-      chunks.push(chunk);
-    }
-    return JSON.parse(Buffer.concat(chunks).toString('utf-8'));
-  } catch (e) {
-    console.error(`Failed to load ${key} from S3`, e);
-    return {};
+    data = await s3.send(new GetObjectCommand({ Bucket: BUCKET_NAME, Key: STAMP_FILE }));
+  } catch (err) {
+    if (err.name !== 'NoSuchKey') throw err;
+    return { stamps: {}, etag: null };
   }
+  return { stamps: JSON.parse(await data.Body.transformToString()), etag: data.ETag };
 }
 
-// S3 へ JSON 保存
-async function saveJsonToS3(key, data) {
-  await s3.send(new PutObjectCommand({
-    Bucket: BUCKET_NAME,
-    Key: key,
-    Body: JSON.stringify(data, null, 2),
-    ContentType: 'application/json'
-  }));
-}
+// スタンプ設定を更新する。change は最新の設定を受け取って書き換える関数で、
+// false を返すと保存しない（競合時は複数回呼ばれる）
+function updateStamps(change) {
+  return retryOnConflict(async () => {
+    const { stamps, etag } = await loadStamps();
+    if (change(stamps) === false) return false;
 
-// Node.js ReadableStream -> string
-function streamToString(stream) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    stream.on('data', (c) => chunks.push(c));
-    stream.on('error', reject);
-    stream.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+    await s3.send(new PutObjectCommand({
+      Bucket: BUCKET_NAME,
+      Key: STAMP_FILE,
+      Body: JSON.stringify(stamps, null, 2),
+      ContentType: 'application/json',
+      ...unchangedSince(etag)
+    }));
+    return true;
   });
 }
 
 // 管理トップ
-router.get('/', async (req, res) => {
-  const stamps = await loadJsonFromS3(STAMP_FILE);
+router.get('/', wrap(async (req, res) => {
+  const { stamps } = await loadStamps();
   const proto = req.get('x-forwarded-proto') || req.protocol;
   const baseUrl = `${proto}://${req.get('host')}`;
   res.render('admin/index', { stamps, baseUrl });
-});
+}));
 
 // QRコード一覧
-router.get('/qrcodes', async (req, res) => {
+router.get('/qrcodes', wrap(async (req, res) => {
   const proto = req.get('x-forwarded-proto') || req.protocol;
   const baseUrl = `${proto}://${req.get('host')}`;
-  const stamps = await loadJsonFromS3(STAMP_FILE);
+  const { stamps } = await loadStamps();
   const qrList = Object.keys(stamps).map(id => ({
     id,
     name: stamps[id].name,
@@ -93,104 +94,83 @@ router.get('/qrcodes', async (req, res) => {
   }
 
   res.render('admin/qrcodes', { qrList });
-});
+}));
 
 // スタンプ名・ハッシュ更新
-router.post('/qrcodes', express.urlencoded({ extended: true }), async (req, res) => {
+router.post('/qrcodes', express.urlencoded({ extended: true }), wrap(async (req, res) => {
   // 既存データに上書きし、フォームにない項目（hash / logo）は保持する
-  const stamps = await loadJsonFromS3(STAMP_FILE);
-  for (const id of Object.keys(stamps)) {
-    const name = req.body[`name_${id}`];
-    const hash = req.body[`hash_${id}`];
-    if (name) stamps[id].name = name;
-    if (hash) stamps[id].hash = hash;
-  }
-  // 読み込み失敗時に空データで上書きしない
-  if (Object.keys(stamps).length === 0) {
-    return res.status(500).send('スタンプ情報を読み込めませんでした');
-  }
-  await saveJsonToS3(STAMP_FILE, stamps);
+  await updateStamps((stamps) => {
+    for (const id of Object.keys(stamps)) {
+      const name = req.body[`name_${id}`];
+      const hash = req.body[`hash_${id}`];
+      if (name) stamps[id].name = name;
+      if (hash) stamps[id].hash = hash;
+    }
+  });
   res.redirect('/admin/qrcodes');
-});
+}));
 
 // スタンプ追加
-router.post('/add-stamp', async (req, res) => {
+router.post('/add-stamp', wrap(async (req, res) => {
   const { name } = req.body;
   if (!name) return res.status(400).send('スタンプ名が必要です');
 
-  const stamps = await loadJsonFromS3(STAMP_FILE);
   const newId = uuidv4();
   const hash = crypto.randomBytes(16).toString('hex');
 
-  stamps[newId] = {
-    name,
-    hash,
-    logo: null // 初期状態ではロゴなし
-  };
-
-  await saveJsonToS3(STAMP_FILE, stamps);
+  await updateStamps((stamps) => {
+    stamps[newId] = {
+      name,
+      hash,
+      logo: null // 初期状態ではロゴなし
+    };
+  });
   res.redirect('/admin');
-});
+}));
 
 // アイコンアップロード
-router.post('/upload-icon/:stampId', upload.single('icon'), async (req, res) => {
-  try {
-    const { stampId } = req.params;
-    
-    if (!req.file) {
-      return res.status(400).send('ファイルが選択されていません');
-    }
+router.post('/upload-icon/:stampId', upload.single('icon'), wrap(async (req, res) => {
+  const { stampId } = req.params;
 
-    const stamps = await loadJsonFromS3(STAMP_FILE);
-    
-    if (!stamps[stampId]) {
-      return res.status(404).send('スタンプが見つかりません');
-    }
-
-    // ファイル名を生成（元の拡張子を保持）
-    const ext = path.extname(req.file.originalname);
-    const fileName = `${stampId}${ext}`;
-    const s3Key = `logos/${fileName}`;
-
-    // S3にアップロード
-    await s3.send(new PutObjectCommand({
-      Bucket: BUCKET_NAME,
-      Key: s3Key,
-      Body: req.file.buffer,
-      ContentType: req.file.mimetype
-    }));
-
-    // stamp-names.json を更新
-    stamps[stampId].logo = fileName;
-    await saveJsonToS3(STAMP_FILE, stamps);
-
-    res.redirect('/admin');
-  } catch (err) {
-    console.error('Icon upload error:', err);
-    res.status(500).send('アイコンのアップロードに失敗しました');
+  if (!req.file) {
+    return res.status(400).send('ファイルが選択されていません');
   }
-});
+
+  const { stamps: current } = await loadStamps();
+  if (!current[stampId]) {
+    return res.status(404).send('スタンプが見つかりません');
+  }
+
+  // ファイル名を生成（元の拡張子を保持）
+  const ext = path.extname(req.file.originalname);
+  const fileName = `${stampId}${ext}`;
+
+  // S3にアップロード
+  await s3.send(new PutObjectCommand({
+    Bucket: BUCKET_NAME,
+    Key: `logos/${fileName}`,
+    Body: req.file.buffer,
+    ContentType: req.file.mimetype
+  }));
+
+  await updateStamps((stamps) => {
+    if (!stamps[stampId]) return false;
+    stamps[stampId].logo = fileName;
+  });
+  res.redirect('/admin');
+}));
 
 // アイコン削除
-router.post('/delete-icon/:stampId', async (req, res) => {
-  try {
-    const { stampId } = req.params;
-    const stamps = await loadJsonFromS3(STAMP_FILE);
-    
-    if (!stamps[stampId]) {
-      return res.status(404).send('スタンプが見つかりません');
-    }
+router.post('/delete-icon/:stampId', wrap(async (req, res) => {
+  const { stampId } = req.params;
 
-    // ロゴ情報を削除
+  const updated = await updateStamps((stamps) => {
+    if (!stamps[stampId]) return false;
     stamps[stampId].logo = null;
-    await saveJsonToS3(STAMP_FILE, stamps);
-
-    res.redirect('/admin');
-  } catch (err) {
-    console.error('Icon delete error:', err);
-    res.status(500).send('アイコンの削除に失敗しました');
-  }
-});
+  });
+  if (!updated) return res.status(404).send('スタンプが見つかりません');
+  res.redirect('/admin');
+}));
 
 // 統計ページ
 router.get('/statistics', async (req, res) => { // ★ adminAuth を削除（すでに app.use で適用されている）
@@ -201,7 +181,7 @@ router.get('/statistics', async (req, res) => { // ★ adminAuth を削除（す
     let fromDate = dateFrom ? new Date(dateFrom + 'T00:00:00Z') : null;
     let toDate = dateTo ? new Date(dateTo + 'T23:59:59Z') : null;
     
-    const allStamps = await loadJsonFromS3(STAMP_FILE);
+    const { stamps: allStamps } = await loadStamps();
     
     // S3からすべてのユーザースタンプファイルを取得
     const listCommand = new ListObjectsV2Command({
@@ -319,6 +299,22 @@ router.get('/statistics', async (req, res) => { // ★ adminAuth を削除（す
     console.error('Statistics error:', err);
     res.status(500).send('集計エラー');
   }
+});
+
+// 管理画面のエラー処理
+router.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+
+  // 選択したファイルの問題（形式違い・サイズ超過）
+  if (err.status === 400) return res.status(400).send(err.message);
+  if (err instanceof multer.MulterError) {
+    return res.status(400).send(`ファイルをアップロードできません: ${err.message}`);
+  }
+
+  console.error(`${req.method} ${req.originalUrl} failed`, err);
+  res.status(503).send(req.method === 'GET'
+    ? '読み込めませんでした。少し待ってから開き直してください。'
+    : '処理に失敗しました。変更は保存していません。少し待ってから、もう一度お試しください。');
 });
 
 module.exports = router;
